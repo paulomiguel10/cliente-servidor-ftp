@@ -1,17 +1,12 @@
 /*
- * servidor.c — Servidor FTP — WINDOWS
+ * servidor.c
+ * Projeto RC 2026/S2 - Servidor FTP (Windows)
+ * João Vitor e Paulo Miguel
  *
- * - Escuta comandos na porta 20001/TCP (canal de controle).
- * - Modo ATIVO: para transferir dados, o servidor abre a conexão a partir da
- *   porta 20000/TCP até a porta de dados informada pelo cliente.
- * - Aceita até MAX_CLIENTES sessões simultâneas (uma thread por cliente).
- * - Mantém uma tabela de controle com login e endereço socket de cada cliente.
- * - Confere o endereço socket de origem a cada comando recebido.
- * - Cada cliente usa 2 threads no servidor: a de controle (sessao_thread) e
- *   uma thread de transferência criada para cada uso do canal de dados.
- * - Comandos: LOGIN, PORTA, ECHO, LS, GET, PUT, DELETE, BIN, ASCII, QUIT.
+ * Controle: TCP 20001 (escuta)
+ * Dados:    TCP 20000 -> porta do cliente (modo ativo)
  *
- * Uso: servidor.exe [pasta_servida]
+ * Uso: servidor.exe [pasta]
  */
 #include "protocolo.h"
 
@@ -21,26 +16,24 @@
 #include <string.h>
 #include <inttypes.h>
 
-/* ---------- Tabela de controle ---------- */
 typedef struct {
-    int                ativo;          /* 1 = posição em uso                  */
-    int                logado;         /* 1 = já fez LOGIN                    */
-    SOCKET             fd;             /* socket do canal de controle         */
+    int                ativo;
+    int                logado;
+    SOCKET             fd;             /* canal de controle      */
     char               usuario[MAX_NOME];
-    struct sockaddr_in end;            /* endereço socket do cliente (login)  */
-    uint16_t           porta_dados;    /* porta onde o cliente espera dados   */
-    int                modo_bin;       /* 1 = BINARY, 0 = ASCII               */
-    uint32_t           seq;            /* próximo nº de sequência a enviar    */
+    struct sockaddr_in end;            /* endereço do login      */
+    uint16_t           porta_dados;
+    int                modo_bin;       /* 1 = BIN, 0 = ASCII     */
+    uint32_t           seq;            /* seq das respostas      */
 } Sessao;
 
 static Sessao           tabela[MAX_CLIENTES];
-static CRITICAL_SECTION cs_tabela;     /* "mutex" do Windows */
+static CRITICAL_SECTION cs_tabela;
 static CRITICAL_SECTION cs_log;
 
 static char nome_maquina[256];
 static char dir_servidor[MAX_PATH];
 
-/* ---------- Utilidades ---------- */
 static void logf_(const char *fmt, ...)
 {
     va_list ap;
@@ -90,7 +83,6 @@ static void imprimir_tabela(void)
     LeaveCriticalSection(&cs_tabela);
 }
 
-/* Envia resposta pelo canal de controle, com nº de sequência da sessão. */
 static int responder(Sessao *s, uint8_t cod, const char *msg)
 {
     return enviar_texto(s->fd, s->seq++, cod, msg);
@@ -106,8 +98,7 @@ static int responderf(Sessao *s, uint8_t cod, const char *fmt, ...)
     return responder(s, cod, msg);
 }
 
-/* Só aceita nomes simples de arquivo: impede sair da pasta servida
- * (ex.: "..\..\Windows\arquivo" ou "C:\arquivo"). */
+/* aceita só nome simples de arquivo: nada de "..", caminho ou unidade */
 static int nome_valido(const char *nome)
 {
     if (!nome || !*nome) return 0;
@@ -123,21 +114,18 @@ static int eh_pasta(const char *nome)
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-/* ---------- Canal de dados (modo ativo) ---------- */
+/* ---- canal de dados ---- */
 
-/* Abre conexão DO servidor (porta local 20000) PARA o cliente. */
 static SOCKET abrir_canal_dados(const Sessao *s)
 {
     SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd == INVALID_SOCKET) return INVALID_SOCKET;
 
-    /* Vários clientes usam a porta 20000 do servidor ao mesmo tempo:
-     * SO_REUSEADDR permite vários sockets presos à mesma porta local.
-     * Cada conexão continua única porque o destino (IP:porta do cliente) muda. */
+    /* várias sessões saem da mesma porta 20000 ao mesmo tempo */
     BOOL um = TRUE;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&um, sizeof um);
 
-    DWORD tempo = 15000;   /* 15 s (no Windows o timeout é em milissegundos) */
+    DWORD tempo = 15000;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tempo, sizeof tempo);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tempo, sizeof tempo);
 
@@ -152,8 +140,8 @@ static SOCKET abrir_canal_dados(const Sessao *s)
         return INVALID_SOCKET;
     }
 
-    struct sockaddr_in destino = s->end;            /* mesmo IP do cliente  */
-    destino.sin_port = htons(s->porta_dados);       /* porta de dados dele  */
+    struct sockaddr_in destino = s->end;
+    destino.sin_port = htons(s->porta_dados);
     if (connect(fd, (struct sockaddr *)&destino, sizeof destino) == SOCKET_ERROR) {
         logf_("connect no canal de dados falhou (erro %d)", WSAGetLastError());
         closesocket(fd);
@@ -162,28 +150,25 @@ static SOCKET abrir_canal_dados(const Sessao *s)
     return fd;
 }
 
-/* Fecha o canal de dados deixando o CLIENTE fechar primeiro.
- * Quem fecha primeiro fica em TIME_WAIT (no Windows, até 4 min); se fosse o
- * servidor, a próxima conexão 20000 -> mesma porta do cliente falharia. */
+/* O cliente fecha primeiro e fica com o TIME_WAIT. Se o servidor fechasse
+ * primeiro, a próxima conexão 20000 -> mesma porta do cliente falharia. */
 static void fechar_canal_dados(SOCKET fd)
 {
     char lixo[64];
-    while (recv(fd, lixo, sizeof lixo, 0) > 0) { /* espera o cliente fechar */ }
+    while (recv(fd, lixo, sizeof lixo, 0) > 0) { }
     closesocket(fd);
 }
-
-/* ---------- Thread de transferência ---------- */
 
 typedef enum { T_TEXTO, T_ENVIAR_ARQ, T_RECEBER_ARQ } TipoTransf;
 
 typedef struct {
     Sessao     *s;
     TipoTransf  tipo;
-    const char *texto;      /* T_TEXTO: conteúdo a enviar (ECHO, LS)  */
+    const char *texto;      /* ECHO, LS */
     size_t      tam_texto;
-    FILE       *arq;        /* T_ENVIAR_ARQ (GET) / T_RECEBER_ARQ (PUT) */
-    long long   bytes;      /* bytes transferidos                      */
-    int         resultado;  /* 0 = ok, -1 = erro                       */
+    FILE       *arq;        /* GET, PUT */
+    long long   bytes;
+    int         resultado;  /* 0 ok, -1 erro */
 } Transferencia;
 
 static DWORD WINAPI thread_dados(LPVOID arg)
@@ -199,7 +184,6 @@ static DWORD WINAPI thread_dados(LPVOID arg)
     int ok = 1;
 
     if (t->tipo == T_TEXTO) {
-        /* Envia o texto em blocos de até MAX_PAYLOAD bytes. */
         size_t pos = 0;
         while (ok && pos < t->tam_texto) {
             size_t n = t->tam_texto - pos;
@@ -211,7 +195,6 @@ static DWORD WINAPI thread_dados(LPVOID arg)
         if (ok) ok = enviar_pacote(fd, seq++, RESP_FIM, NULL, 0) == 0;
 
     } else if (t->tipo == T_ENVIAR_ARQ) {
-        /* GET: lê o arquivo em blocos e envia cada bloco num pacote. */
         char bloco[MAX_PAYLOAD];
         size_t n;
         while (ok && (n = fread(bloco, 1, sizeof bloco, t->arq)) > 0) {
@@ -221,8 +204,7 @@ static DWORD WINAPI thread_dados(LPVOID arg)
         if (ok && ferror(t->arq)) ok = 0;
         if (ok) ok = enviar_pacote(fd, seq++, RESP_FIM, NULL, 0) == 0;
 
-    } else { /* T_RECEBER_ARQ */
-        /* PUT: recebe pacotes até RESP_FIM e grava no arquivo. */
+    } else {
         Pacote *p = (Pacote *)malloc(sizeof *p);
         ok = p != NULL;
         int fim = 0;
@@ -243,7 +225,6 @@ static DWORD WINAPI thread_dados(LPVOID arg)
     return 0;
 }
 
-/* Cria a segunda thread (transferência) e espera ela terminar. */
 static int transferir(Transferencia *t)
 {
     HANDLE th = CreateThread(NULL, 0, thread_dados, t, 0, NULL);
@@ -253,7 +234,7 @@ static int transferir(Transferencia *t)
     return t->resultado;
 }
 
-/* ---------- Tratamento dos comandos ---------- */
+/* ---- comandos ---- */
 
 static void cmd_login(Sessao *s, const Pacote *p)
 {
@@ -264,15 +245,15 @@ static void cmd_login(Sessao *s, const Pacote *p)
     getpeername(s->fd, (struct sockaddr *)&origem, &tam);
 
     EnterCriticalSection(&cs_tabela);
-    snprintf(s->usuario, sizeof s->usuario, "%.*s", MAX_NOME - 1, p->payload); /* guarda o usuário */
-    s->end    = origem;                                                         /* guarda o socket  */
+    snprintf(s->usuario, sizeof s->usuario, "%.*s", MAX_NOME - 1, p->payload);
+    s->end    = origem;
     s->logado = 1;
     LeaveCriticalSection(&cs_tabela);
 
     char buf[64];
     logf_("LOGIN de '%s' a partir de %s", s->usuario, end_str(&s->end, buf, sizeof buf));
 
-    /* A resposta leva "maquina:/diretorio/" para o cliente montar o prompt. */
+    /* "maquina:diretorio/" vira o prompt do cliente */
     char prompt[sizeof nome_maquina + sizeof dir_servidor + 2];
     snprintf(prompt, sizeof prompt, "%s:%s/", nome_maquina, dir_servidor);
     responder(s, RESP_OK, prompt);
@@ -305,7 +286,6 @@ static void cmd_echo(Sessao *s, const Pacote *p)
     }
 }
 
-/* LS: monta a lista de arquivos da pasta e envia pelo canal de dados. */
 static void cmd_ls(Sessao *s)
 {
     size_t cap = 4096, tam = 0;
@@ -353,14 +333,13 @@ static void cmd_ls(Sessao *s)
     free(lista);
 }
 
-/* GET: servidor -> cliente */
 static void cmd_get(Sessao *s, const Pacote *p)
 {
     const char *nome = p->payload;
     if (!nome_valido(nome)) { responder(s, RESP_ERRO, "Nome de arquivo inválido"); return; }
     if (eh_pasta(nome))     { responder(s, RESP_ERRO, "É uma pasta, não um arquivo"); return; }
 
-    /* BIN: bytes exatos. ASCII: modo texto (o Windows converte \r\n <-> \n). */
+    /* ASCII: modo texto do Windows converte \r\n <-> \n */
     FILE *f = fopen(nome, s->modo_bin ? "rb" : "r");
     if (!f) { responderf(s, RESP_ERRO, "Arquivo não encontrado: %s", nome); return; }
 
@@ -377,8 +356,7 @@ static void cmd_get(Sessao *s, const Pacote *p)
     }
 }
 
-/* PUT: cliente -> servidor. Grava primeiro em "nome.part" e só renomeia
- * no fim, para não destruir o arquivo antigo se a transferência falhar. */
+/* grava em "nome.part" e só renomeia no fim, para não perder o arquivo antigo */
 static void cmd_put(Sessao *s, const Pacote *p)
 {
     const char *nome = p->payload;
@@ -426,7 +404,8 @@ static void cmd_modo(Sessao *s, int bin)
     responder(s, RESP_OK, bin ? "Modo de transferência: BINARY" : "Modo de transferência: ASCII");
 }
 
-/* ---------- Thread de controle de cada cliente ---------- */
+/* ---- sessão ---- */
+
 static DWORD WINAPI sessao_thread(LPVOID arg)
 {
     Sessao *s = (Sessao *)arg;
@@ -435,7 +414,7 @@ static DWORD WINAPI sessao_thread(LPVOID arg)
 
     while (p && receber_pacote(s->fd, p) == 1) {
 
-        /* Requisito: verificar o endereço socket de origem de cada comando. */
+        /* confere o endereço de origem de cada comando com o do login */
         if (s->logado) {
             struct sockaddr_in origem;
             int tam = sizeof origem;
@@ -458,7 +437,6 @@ static DWORD WINAPI sessao_thread(LPVOID arg)
             break;
         }
 
-        /* Comandos que usam o canal de dados precisam da porta do cliente. */
         if ((p->cmd == CMD_ECHO || p->cmd == CMD_LS || p->cmd == CMD_GET || p->cmd == CMD_PUT)
             && s->porta_dados == 0) {
             responder(s, RESP_ERRO, "Porta de dados não informada");
@@ -484,16 +462,15 @@ static DWORD WINAPI sessao_thread(LPVOID arg)
           end_str(&s->end, buf, sizeof buf));
     closesocket(s->fd);
     EnterCriticalSection(&cs_tabela);
-    memset(s, 0, sizeof *s);              /* libera a posição na tabela */
+    memset(s, 0, sizeof *s);
     LeaveCriticalSection(&cs_tabela);
     imprimir_tabela();
     return 0;
 }
 
-/* ---------- main ---------- */
 int main(int argc, char **argv)
 {
-    SetConsoleOutputCP(CP_UTF8);          /* acentos corretos no console */
+    SetConsoleOutputCP(CP_UTF8);
     InitializeCriticalSection(&cs_tabela);
     InitializeCriticalSection(&cs_log);
     if (iniciar_winsock() < 0) return 1;
@@ -503,7 +480,7 @@ int main(int argc, char **argv)
         return 1;
     }
     GetCurrentDirectoryA(sizeof dir_servidor, dir_servidor);
-    for (char *c = dir_servidor; *c; c++) if (*c == '\\') *c = '/';   /* C:/pasta/ */
+    for (char *c = dir_servidor; *c; c++) if (*c == '\\') *c = '/';
     gethostname(nome_maquina, sizeof nome_maquina);
 
     SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -534,7 +511,6 @@ int main(int argc, char **argv)
         char buf[64];
         end_str(&cli, buf, sizeof buf);
 
-        /* Procura uma posição livre na tabela de controle. */
         EnterCriticalSection(&cs_tabela);
         int livre = -1;
         for (int i = 0; i < MAX_CLIENTES; i++)
@@ -544,7 +520,7 @@ int main(int argc, char **argv)
             tabela[livre].ativo    = 1;
             tabela[livre].fd       = fd;
             tabela[livre].end      = cli;
-            tabela[livre].modo_bin = 1;   /* padrão: BINARY */
+            tabela[livre].modo_bin = 1;
         }
         LeaveCriticalSection(&cs_tabela);
 
@@ -566,6 +542,6 @@ int main(int argc, char **argv)
             LeaveCriticalSection(&cs_tabela);
             continue;
         }
-        CloseHandle(th);   /* a thread continua rodando sozinha (detach) */
+        CloseHandle(th);
     }
 }

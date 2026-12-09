@@ -1,15 +1,13 @@
 /*
- * protocolo.c — Envio e recebimento de pacotes sobre TCP (Windows / Winsock2).
- *
- * send()/recv() podem enviar/receber MENOS bytes do que o pedido,
- * por isso as funções enviar_tudo()/receber_tudo() repetem até completar.
+ * protocolo.c
+ * Serialização e envio/recebimento de pacotes sobre TCP.
  */
 #include "protocolo.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#define TAM_CABECALHO 9   /* seq(4) + cmd(1) + len(4) */
+#define TAM_CABECALHO 9
 
 int iniciar_winsock(void)
 {
@@ -22,6 +20,7 @@ int iniciar_winsock(void)
     return 0;
 }
 
+/* send() pode enviar menos que n bytes: repete até completar */
 static int enviar_tudo(SOCKET fd, const void *buf, size_t n)
 {
     const char *p = (const char *)buf;
@@ -37,7 +36,7 @@ static int enviar_tudo(SOCKET fd, const void *buf, size_t n)
     return 0;
 }
 
-/* Retorna 1 = ok, 0 = conexão fechada, -1 = erro */
+/* idem para recv(); 0 = o outro lado fechou */
 static int receber_tudo(SOCKET fd, void *buf, size_t n)
 {
     char *p = (char *)buf;
@@ -58,6 +57,7 @@ int enviar_pacote(SOCKET fd, uint32_t seq, uint8_t cmd, const void *payload, uin
 {
     if (len > MAX_PAYLOAD) return -1;
 
+    /* cabeçalho montado byte a byte (sem padding da struct) */
     unsigned char cab[TAM_CABECALHO];
     uint32_t seq_n = htonl(seq);
     uint32_t len_n = htonl(len);
@@ -91,7 +91,7 @@ int receber_pacote(SOCKET fd, Pacote *p)
     p->cmd = cab[4];
     p->len = ntohl(len_n);
 
-    if (p->len > MAX_PAYLOAD) return -1;   /* pacote inválido */
+    if (p->len > MAX_PAYLOAD) return -1;
 
     if (p->len > 0) {
         r = receber_tudo(fd, p->payload, p->len);

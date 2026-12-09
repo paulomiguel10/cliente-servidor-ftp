@@ -1,17 +1,12 @@
 /*
- * cliente.c — Cliente FTP — WINDOWS
+ * cliente.c
+ * Projeto RC 2026/S2 - Cliente FTP (Windows)
+ * João Vitor e Paulo Miguel
  *
- * - Conecta no servidor pela porta 20001/TCP (canal de controle).
- * - Dois threads:
- *     1) principal: lê comandos, envia ao servidor e mostra as respostas;
- *     2) dados: espera o SERVIDOR conectar (modo ativo) e transfere os dados
- *        (recebe no ECHO/LS/GET, envia no PUT).
- * - Prompt no formato  maquina:/diretorio/>
- * - Os arquivos do GET são gravados (e os do PUT são lidos) na pasta em que
- *   o cliente foi aberto.
+ * Thread principal: comandos e respostas (controle, TCP 20001)
+ * Thread de dados:  aceita a conexão do servidor (modo ativo)
  *
  * Uso: cliente.exe [ip_servidor] [usuario]
- *      ex.: cliente.exe 127.0.0.1 joao
  */
 #include "protocolo.h"
 
@@ -22,24 +17,22 @@
 #include <string.h>
 
 static SOCKET             fd_controle = INVALID_SOCKET;
-static SOCKET             fd_escuta   = INVALID_SOCKET;  /* onde o servidor conecta */
-static struct sockaddr_in end_servidor;                  /* para conferir a origem  */
-static uint32_t           seq         = 0;               /* nº de sequência         */
+static SOCKET             fd_escuta   = INVALID_SOCKET;
+static struct sockaddr_in end_servidor;
+static uint32_t           seq         = 0;
 static char               prompt[MAX_PAYLOAD + 1] = "?:/";
 static CRITICAL_SECTION   cs_tela;
 
-/* ---------- Transferência pendente ----------
- * A thread de comandos anota aqui o que a thread de dados deve fazer
- * quando o servidor conectar no canal de dados. */
+/* tarefa que a thread de dados executa quando o servidor conectar */
 typedef struct {
-    int  cmd;                  /* 0 = nada, CMD_ECHO, CMD_LS, CMD_GET, CMD_PUT */
-    char arquivo[MAX_PATH];    /* arquivo local (GET/PUT)                      */
-    int  modo_bin;             /* 1 = BINARY, 0 = ASCII                        */
+    int  cmd;                  /* 0, CMD_ECHO, CMD_LS, CMD_GET ou CMD_PUT */
+    char arquivo[MAX_PATH];
+    int  modo_bin;
 } Pendente;
 
 static Pendente         pendente;
 static CRITICAL_SECTION cs_pendente;
-static int              modo_bin = 1;     /* o servidor também começa em BINARY */
+static int              modo_bin = 1;
 
 static void definir_pendente(int cmd, const char *arquivo)
 {
@@ -61,10 +54,9 @@ static void tela(const char *fmt, ...)
     LeaveCriticalSection(&cs_tela);
 }
 
-/* ---------- Thread de dados ---------- */
+/* ---- canal de dados ---- */
 
-/* Recebe pacotes até RESP_FIM. Se f != NULL grava neles, senão mostra na tela.
- * eco = 1 mostra com o prefixo [canal de dados]. Retorna bytes ou -1. */
+/* recebe até RESP_FIM; grava em f ou mostra na tela. Retorna bytes ou -1 */
 static long long receber_dados(SOCKET fd, FILE *f, int eco, const struct sockaddr_in *origem)
 {
     Pacote *p = (Pacote *)malloc(sizeof *p);
@@ -95,7 +87,6 @@ static long long receber_dados(SOCKET fd, FILE *f, int eco, const struct sockadd
     return ok ? total : -1;
 }
 
-/* Envia o arquivo em blocos e termina com RESP_FIM. Retorna bytes ou -1. */
 static long long enviar_arquivo(SOCKET fd, FILE *f)
 {
     char bloco[MAX_PAYLOAD];
@@ -118,9 +109,8 @@ static DWORD WINAPI thread_dados(LPVOID arg)
         struct sockaddr_in origem;
         int tam = sizeof origem;
         SOCKET fd = accept(fd_escuta, (struct sockaddr *)&origem, &tam);
-        if (fd == INVALID_SOCKET) break;   /* socket de escuta fechado (QUIT) */
+        if (fd == INVALID_SOCKET) break;   /* escuta fechada no QUIT */
 
-        /* Só aceita conexões de dados vindas do próprio servidor. */
         if (origem.sin_addr.s_addr != end_servidor.sin_addr.s_addr) {
             tela("[dados] conexão de %s recusada (não é o servidor)\n", inet_ntoa(origem.sin_addr));
             closesocket(fd);
@@ -143,7 +133,6 @@ static DWORD WINAPI thread_dados(LPVOID arg)
             break;
 
         case CMD_GET: {
-            /* BIN: bytes exatos. ASCII: modo texto (o Windows converte \n -> \r\n). */
             FILE *f = fopen(t.arquivo, t.modo_bin ? "wb" : "w");
             if (!f) { tela("[dados] não foi possível criar %s\n", t.arquivo); break; }
             bytes = receber_dados(fd, f, 0, &origem);
@@ -166,12 +155,12 @@ static DWORD WINAPI thread_dados(LPVOID arg)
         default:
             tela("[dados] conexão inesperada, ignorada\n");
         }
-        closesocket(fd);   /* o cliente fecha primeiro (ver fechar_canal_dados no servidor) */
+        closesocket(fd);   /* cliente fecha primeiro (TIME_WAIT fica aqui) */
     }
     return 0;
 }
 
-/* Cria o socket de escuta de dados numa porta livre e devolve a porta. */
+/* porta 0: o sistema escolhe uma porta livre */
 static int criar_escuta_dados(void)
 {
     fd_escuta = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -181,7 +170,7 @@ static int criar_escuta_dados(void)
     memset(&end, 0, sizeof end);
     end.sin_family      = AF_INET;
     end.sin_addr.s_addr = htonl(INADDR_ANY);
-    end.sin_port        = 0;            /* 0 = o sistema escolhe uma porta livre */
+    end.sin_port        = 0;
     if (bind(fd_escuta, (struct sockaddr *)&end, sizeof end) == SOCKET_ERROR) return -1;
     if (listen(fd_escuta, 4) == SOCKET_ERROR) return -1;
 
@@ -190,9 +179,8 @@ static int criar_escuta_dados(void)
     return ntohs(end.sin_port);
 }
 
-/* ---------- Canal de controle ---------- */
+/* ---- canal de controle ---- */
 
-/* Espera a resposta do servidor. Retorna o código (RESP_OK/RESP_ERRO). */
 static int esperar_resposta(Pacote *p)
 {
     if (receber_pacote(fd_controle, p) != 1) {
@@ -207,7 +195,6 @@ static void mostrar(const Pacote *p)
     tela("%s %s\n", p->cmd == RESP_OK ? "[OK]" : "[ERRO]", p->payload);
 }
 
-/* Converte o texto digitado no código do comando. */
 static int codigo_do_comando(const char *palavra)
 {
     if (!_stricmp(palavra, "quit"))   return CMD_QUIT;
@@ -228,7 +215,7 @@ static void ajuda(void)
 
 int main(int argc, char **argv)
 {
-    SetConsoleOutputCP(CP_UTF8);          /* acentos corretos no console */
+    SetConsoleOutputCP(CP_UTF8);
     InitializeCriticalSection(&cs_tela);
     InitializeCriticalSection(&cs_pendente);
     if (iniciar_winsock() < 0) return 1;
@@ -245,7 +232,6 @@ int main(int argc, char **argv)
         usuario[strcspn(usuario, "\r\n")] = '\0';
     }
 
-    /* 1) Conecta no canal de controle (porta 20001) */
     fd_controle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     memset(&end_servidor, 0, sizeof end_servidor);
     end_servidor.sin_family      = AF_INET;
@@ -257,24 +243,20 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* 2) Mensagem de boas-vindas: conexão estabelecida ou recusada */
     Pacote *p = (Pacote *)malloc(sizeof *p);
     if (!p) return 1;
     esperar_resposta(p);
     mostrar(p);
     if (p->cmd != RESP_OK) { closesocket(fd_controle); WSACleanup(); return 1; }
 
-    /* 3) Prepara o canal de dados e inicia a thread de dados */
     int porta_dados = criar_escuta_dados();
     if (porta_dados < 0) { printf("Falha ao abrir escuta de dados (erro %d)\n", WSAGetLastError()); return 1; }
     HANDLE th = CreateThread(NULL, 0, thread_dados, NULL, 0, NULL);
 
-    /* 4) LOGIN -> o servidor responde "maquina:/diretorio/" */
     enviar_texto(fd_controle, seq++, CMD_LOGIN, usuario);
     if (esperar_resposta(p) != RESP_OK) { mostrar(p); return 1; }
     snprintf(prompt, sizeof prompt, "%s", p->payload);
 
-    /* 5) Informa a porta de dados (o servidor conectará nela a partir da 20000) */
     char txt[16];
     snprintf(txt, sizeof txt, "%d", porta_dados);
     enviar_texto(fd_controle, seq++, CMD_PORTA, txt);
@@ -283,7 +265,6 @@ int main(int argc, char **argv)
 
     ajuda();
 
-    /* 6) Laço de comandos */
     char linha[MAX_PAYLOAD + 64];
     for (;;) {
         tela("%s> ", prompt);
@@ -298,7 +279,6 @@ int main(int argc, char **argv)
         char *arg = cmd;
         while (*arg && !isspace((unsigned char)*arg)) arg++;
         if (*arg) { *arg++ = '\0'; while (isspace((unsigned char)*arg)) arg++; }
-        /* tira espaços do fim do argumento */
         for (size_t n = strlen(arg); n > 0 && isspace((unsigned char)arg[n - 1]); n--) arg[n - 1] = '\0';
 
         if (!_stricmp(cmd, "help") || !strcmp(cmd, "?")) { ajuda(); continue; }
@@ -311,20 +291,18 @@ int main(int argc, char **argv)
             continue;
         }
 
-        /* PUT: confere antes se o arquivo local existe. */
         if (codigo == CMD_PUT) {
             FILE *f = fopen(arg, "rb");
             if (!f) { tela("[ERRO] Arquivo local não encontrado: %s\n", arg); continue; }
             fclose(f);
         }
 
-        /* Avisa a thread de dados o que fazer quando o servidor conectar. */
         if (codigo == CMD_ECHO || codigo == CMD_LS || codigo == CMD_GET || codigo == CMD_PUT)
             definir_pendente(codigo, arg);
 
         enviar_texto(fd_controle, seq++, (uint8_t)codigo, arg);
         esperar_resposta(p);
-        definir_pendente(0, NULL);   /* transferência terminou (ou não aconteceu) */
+        definir_pendente(0, NULL);
         mostrar(p);
 
         if (p->cmd == RESP_OK && codigo == CMD_BIN)   modo_bin = 1;
@@ -332,7 +310,7 @@ int main(int argc, char **argv)
         if (codigo == CMD_QUIT) break;
     }
 
-    closesocket(fd_escuta);               /* acorda o accept() da thread de dados */
+    closesocket(fd_escuta);
     if (th) { WaitForSingleObject(th, 3000); CloseHandle(th); }
     closesocket(fd_controle);
     free(p);
